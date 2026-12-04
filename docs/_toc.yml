@@ -18,6 +18,12 @@ parts:
     title: Other atmospheric forcing
   - file: users_guide/checking-forcing
     title: Checking atmospheric forcing
+  - file: users_guide/forcing-dashboard
+    title: Interactive forcing dashboard
+  - file: users_guide/diff-forcing
+    title: Comparing atmospheric forcing files
+  - file: users_guide/compare-forcing
+    title: Visual forcing comparison
   - file: users_guide/perturb-forcings
     title: Perturbing atmospheric forcings
 

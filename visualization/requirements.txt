@@ -1,0 +1,5 @@
+panel>=1.11
+plotly>=5.20
+xarray
+pandas
+numpy
