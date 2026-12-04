@@ -58,7 +58,7 @@ if [[ "$MODE" == "ERA5" ]]; then
         --month $MONTH \
         --dirout data \
         --request "${SCRIPT_DIR}/mkforcing/custom_request_ERA5.py" \
-        # --domainfile "${SCRIPT_DIR}/domain.nc"
+        --domainfile "${DOMAINFILE}"
     mkforcing/prepare_ERA5_input.sh \
         lrenametime=true lmeteo=false \
         lunzip=true wgtcaf=../wgtdis_era5caf_to_domain.nc \
@@ -80,18 +80,18 @@ else
     python "${SCRIPT_DIR}/mkforcing/download_ERA5_input.py" \
         --year $YEAR --month ${MONTH} \
         --dirout "${SCRIPT_DIR}/cdsapidwn_SEAS5_const" \
-        --request "${SCRIPT_DIR}/mkforcing/custom_request_SEAS5_const.py" # \
-        # --domainfile $DOMAINFILE
+        --request "${SCRIPT_DIR}/mkforcing/custom_request_SEAS5_const.py" \
+        --domainfile "${DOMAINFILE}"
     python "${SCRIPT_DIR}/mkforcing/download_ERA5_input.py" \
         --year ${YEAR} --month ${MONTH} \
         --dirout "${SCRIPT_DIR}/cdsapidwn_SEAS5_24h" \
-        --request "${SCRIPT_DIR}/mkforcing/custom_request_SEAS5_24h.py" #  \
-        # --domainfile $DOMAINFILE
+        --request "${SCRIPT_DIR}/mkforcing/custom_request_SEAS5_24h.py" \
+        --domainfile "${DOMAINFILE}"
     python "${SCRIPT_DIR}/mkforcing/download_ERA5_input.py" \
         --year ${YEAR} --month ${MONTH} \
         --dirout "${SCRIPT_DIR}/cdsapidwn_SEAS5_06h" \
-        --request "${SCRIPT_DIR}/mkforcing/custom_request_SEAS5_06h.py" #  \
-        # --domainfile $DOMAINFILE
+        --request "${SCRIPT_DIR}/mkforcing/custom_request_SEAS5_06h.py" \
+        --domainfile "${DOMAINFILE}"
     mkdir -p "${SCRIPT_DIR}/cdsapidwn_SEAS5"
     python "${SCRIPT_DIR}/mkforcing/seas5_daily_to_6hourly.py" \
         --const "${SCRIPT_DIR}/cdsapidwn_SEAS5_const/download_era5_${YEAR}_${MONTH}.nc" \

@@ -27,6 +27,10 @@ Usage:
     # ERA5 reanalysis with a custom request file:
     python download_ERA5_input.py --year 2017 --month 7 --dirout ./output --request custom_request.py
 
+    # Override the request area using an eCLM domain file:
+    python download_ERA5_input.py --year 2017 --month 7 --dirout ./output \
+        --domainfile domain.nc
+
     # SEAS5 seasonal forecast (uses CDS API fallback):
     python download_ERA5_input.py --year 2017 --month 7 --dirout ./output \\
         --dataset seasonal-original-single-levels --request seas5_request.py
@@ -192,10 +196,56 @@ def detect_file_type(filepath):
     )
 
 
+def area_from_domainfile(domainfile, margin=0.125):
+    """Derive a CDS request area [north, west, south, east] from a domain file.
+
+    For a single-point domain the result is a 0.25 degree box centred on the
+    domain point, matching the previous single-grid-point ERA5 requests.
+
+    Args:
+        domainfile (str): Path to an eCLM domain NetCDF file.
+        margin (float): Margin in degrees added around the domain bounding box.
+
+    Returns:
+        list: CDS area in [north, west, south, east] order.
+    """
+    with xr.open_dataset(domainfile) as ds:
+        lon = lat = None
+        for lon_name, lat_name in (
+            ("lon", "lat"),
+            ("longitude", "latitude"),
+            ("xc", "yc"),
+            ("LONGXY", "LATIXY"),
+        ):
+            if lon_name in ds and lat_name in ds:
+                lon = np.asarray(ds[lon_name].values, dtype=float)
+                lat = np.asarray(ds[lat_name].values, dtype=float)
+                break
+
+        if lon is None or lat is None:
+            raise ValueError(
+                f"No longitude/latitude variables found in domain file "
+                f"'{domainfile}'"
+            )
+
+        lon_min = float(np.nanmin(lon))
+        lon_max = float(np.nanmax(lon))
+        lat_min = float(np.nanmin(lat))
+        lat_max = float(np.nanmax(lat))
+
+    return [
+        lat_max + margin,
+        lon_min - margin,
+        lat_min - margin,
+        lon_max + margin,
+    ]
+
+
 def generate_datarequest(year, monthstr, days,
                          dataset="reanalysis-era5-single-levels",
                          request=None,
-                         target=None):
+                         target=None,
+                         domainfile=None):
     """Generate and execute ERA5 data download request.
 
     "ERA5 hourly data on single levels from 1940 to present":
@@ -208,6 +258,7 @@ def generate_datarequest(year, monthstr, days,
         dataset (str, optional): CDS dataset name. Defaults to 'reanalysis-era5-single-levels'.
         request (dict, optional): Custom CDS request dictionary. If None, uses default request.
         target (str, optional): Output filename. If None, detects filetype and sets extension.
+        domainfile (str, optional): Domain NetCDF file used to override request area.
 
     Returns:
         str: Path to downloaded file
@@ -232,6 +283,9 @@ def generate_datarequest(year, monthstr, days,
             request["day"] = ["01"]
         else:
             request["day"] = days
+
+    if domainfile:
+        request["area"] = area_from_domainfile(domainfile)
 
     # Temporary filename w/o extension if not provided
     auto_detect_extension = target is None
@@ -258,7 +312,8 @@ def generate_datarequest(year, monthstr, days,
     return target
 
 
-def generate_arco_datarequest(year, monthstr, days, request=None):
+def generate_arco_datarequest(year, monthstr, days, request=None,
+                              domainfile=None):
     """Read one month of ERA5 from the ARCO Zarr store and write a ZIP archive.
 
     The output ZIP contains two NetCDF files (``data_stream-oper_stepType-instant.nc``
@@ -281,6 +336,8 @@ def generate_arco_datarequest(year, monthstr, days, request=None):
         days (list): List of day numbers to include.
         request (dict, optional): CDS-style request dictionary.  If *None*,
             ``default_request()`` is used (all 8 ERA5 variables).
+        domainfile (str, optional): Domain NetCDF file used to override
+            request area.
 
     Returns:
         str: Path to the output ZIP archive (in the current working directory).
@@ -293,6 +350,9 @@ def generate_arco_datarequest(year, monthstr, days, request=None):
         request = default_request(year, monthstr, days)
     else:
         request = request.copy()
+
+    if domainfile:
+        request["area"] = area_from_domainfile(domainfile)
 
     api_key = get_arco_api_key()
 
@@ -444,6 +504,16 @@ if __name__ == "__main__":
         default="reanalysis-era5-single-levels",
         help="CDS dataset name (default: reanalysis-era5-single-levels)"
     )
+    parser.add_argument(
+        "--domainfile",
+        type=str,
+        required=False,
+        default=None,
+        help=(
+            "Optional eCLM domain NetCDF file. If given, the request area "
+            "is derived from the domain grid instead of the custom request."
+        ),
+    )
 
     # Parse command-line arguments
     args = parser.parse_args()
@@ -457,6 +527,9 @@ if __name__ == "__main__":
 
     # Resolve request path before changing directory
     request_path = os.path.abspath(args.request) if args.request else None
+    domainfile_path = (
+        os.path.abspath(args.domainfile) if args.domainfile else None
+    )
 
     # change to output directory
     os.chdir(dirout)
@@ -540,11 +613,20 @@ if __name__ == "__main__":
     # seasonal forecasts) → CDS API fallback, since they are not in ARCO.
     if custom_dataset == "reanalysis-era5-single-levels":
         target = generate_arco_datarequest(
-            year, monthstr, days, request=custom_request
+            year,
+            monthstr,
+            days,
+            request=custom_request,
+            domainfile=domainfile_path,
         )
         print(f"ARCO read complete: {os.path.abspath(target)}")
     else:
         target = generate_datarequest(
-            year, monthstr, days, dataset=custom_dataset, request=custom_request
+            year,
+            monthstr,
+            days,
+            dataset=custom_dataset,
+            request=custom_request,
+            domainfile=domainfile_path,
         )
         print(f"Download complete: {os.path.abspath(target)}")
