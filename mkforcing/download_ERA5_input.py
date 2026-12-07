@@ -76,6 +76,19 @@ CDS_DEFAULT_VARIABLES = [
     "mean_total_precipitation_rate",
 ]
 
+# Horizontal spacing of the regular lat/lon grids served by CDS, in degrees.
+# A CDS ``area`` request is a crop performed on the archive grid, so the
+# requested box has to span at least one grid spacing in latitude and
+# longitude.  Otherwise MARS rejects the request with
+# "Assertion failed: Area: non-empty area crop/mask (to at least one point)".
+#   - ERA5 single levels:       0.25 deg grid
+#   - SEAS5 seasonal forecasts: 1 deg grid (see the CDS dataset description)
+CDS_DATASET_GRID_SPACING = {
+    "reanalysis-era5-single-levels": 0.25,
+    "seasonal-original-single-levels": 1.0,
+}
+DEFAULT_GRID_SPACING = 0.25
+
 
 def default_request(year, monthstr, days, variables=None):
     """Return the default ERA5 request dictionary in CDS variable names.
@@ -196,19 +209,26 @@ def detect_file_type(filepath):
     )
 
 
-def area_from_domainfile(domainfile, margin=0.125):
+def area_from_domainfile(domainfile, spacing=DEFAULT_GRID_SPACING):
     """Derive a CDS request area [north, west, south, east] from a domain file.
 
-    For a single-point domain the result is a 0.25 degree box centred on the
-    domain point, matching the previous single-grid-point ERA5 requests.
+    The domain bounding box is padded by half the archive grid spacing, so the
+    requested box always contains at least one grid point of the CDS dataset.
+    For a single-point domain this reproduces the previously used
+    single-grid-point requests: a 0.25 degree box for the 0.25 degree ERA5 grid
+    and a 1 degree box for the 1 degree SEAS5 grid.
 
     Args:
         domainfile (str): Path to an eCLM domain NetCDF file.
-        margin (float): Margin in degrees added around the domain bounding box.
+        spacing (float): Grid spacing of the CDS dataset in degrees.  Half of
+            this value is added as margin on each side.  The box must not be
+            narrower than one grid spacing, otherwise MARS aborts the crop with
+            "Area: non-empty area crop/mask (to at least one point)".
 
     Returns:
         list: CDS area in [north, west, south, east] order.
     """
+    margin = float(spacing) / 2.0
     with xr.open_dataset(domainfile) as ds:
         lon = lat = None
         for lon_name, lat_name in (
@@ -245,7 +265,8 @@ def generate_datarequest(year, monthstr, days,
                          dataset="reanalysis-era5-single-levels",
                          request=None,
                          target=None,
-                         domainfile=None):
+                         domainfile=None,
+                         grid_spacing=None):
     """Generate and execute ERA5 data download request.
 
     "ERA5 hourly data on single levels from 1940 to present":
@@ -259,6 +280,9 @@ def generate_datarequest(year, monthstr, days,
         request (dict, optional): Custom CDS request dictionary. If None, uses default request.
         target (str, optional): Output filename. If None, detects filetype and sets extension.
         domainfile (str, optional): Domain NetCDF file used to override request area.
+        grid_spacing (float, optional): Grid spacing (degrees) of the CDS dataset
+            used to derive the request area. If None, it is looked up in
+            CDS_DATASET_GRID_SPACING for *dataset*.
 
     Returns:
         str: Path to downloaded file
@@ -285,7 +309,11 @@ def generate_datarequest(year, monthstr, days,
             request["day"] = days
 
     if domainfile:
-        request["area"] = area_from_domainfile(domainfile)
+        if grid_spacing is None:
+            grid_spacing = CDS_DATASET_GRID_SPACING.get(
+                dataset, DEFAULT_GRID_SPACING
+            )
+        request["area"] = area_from_domainfile(domainfile, grid_spacing)
 
     # Temporary filename w/o extension if not provided
     auto_detect_extension = target is None
@@ -296,8 +324,14 @@ def generate_datarequest(year, monthstr, days,
             dir='.')
         os.close(temp_fd)  # Close the file descriptor
 
-    # Get the data from cds
-    client.retrieve(dataset, request, target)
+    # Get the data from cds.  Do not leave the empty temporary file behind if
+    # the request fails (e.g. a MARS area/interpolation error).
+    try:
+        client.retrieve(dataset, request, target)
+    except Exception:
+        if auto_detect_extension and os.path.exists(target):
+            os.remove(target)
+        raise
 
     # If target was not provided, detect the file type after download
     if auto_detect_extension:
@@ -313,7 +347,7 @@ def generate_datarequest(year, monthstr, days,
 
 
 def generate_arco_datarequest(year, monthstr, days, request=None,
-                              domainfile=None):
+                              domainfile=None, grid_spacing=None):
     """Read one month of ERA5 from the ARCO Zarr store and write a ZIP archive.
 
     The output ZIP contains two NetCDF files (``data_stream-oper_stepType-instant.nc``
@@ -338,6 +372,9 @@ def generate_arco_datarequest(year, monthstr, days, request=None,
             ``default_request()`` is used (all 8 ERA5 variables).
         domainfile (str, optional): Domain NetCDF file used to override
             request area.
+        grid_spacing (float, optional): ERA5 grid spacing in degrees used to
+            derive the request area.  Defaults to the ERA5 entry of
+            CDS_DATASET_GRID_SPACING.
 
     Returns:
         str: Path to the output ZIP archive (in the current working directory).
@@ -352,7 +389,12 @@ def generate_arco_datarequest(year, monthstr, days, request=None,
         request = request.copy()
 
     if domainfile:
-        request["area"] = area_from_domainfile(domainfile)
+        request["area"] = area_from_domainfile(
+            domainfile,
+            CDS_DATASET_GRID_SPACING["reanalysis-era5-single-levels"]
+            if grid_spacing is None
+            else grid_spacing,
+        )
 
     api_key = get_arco_api_key()
 
@@ -514,6 +556,18 @@ if __name__ == "__main__":
             "is derived from the domain grid instead of the custom request."
         ),
     )
+    parser.add_argument(
+        "--grid-spacing",
+        type=float,
+        required=False,
+        default=None,
+        help=(
+            "Grid spacing in degrees of the CDS dataset's archive grid, used "
+            "to derive the request area from --domainfile (half of it is added "
+            "as margin). Defaults to a per-dataset value: 0.25 for ERA5, 1.0 "
+            "for SEAS5 (seasonal-original-single-levels)."
+        ),
+    )
 
     # Parse command-line arguments
     args = parser.parse_args()
@@ -618,6 +672,7 @@ if __name__ == "__main__":
             days,
             request=custom_request,
             domainfile=domainfile_path,
+            grid_spacing=args.grid_spacing,
         )
         print(f"ARCO read complete: {os.path.abspath(target)}")
     else:
@@ -628,5 +683,6 @@ if __name__ == "__main__":
             dataset=custom_dataset,
             request=custom_request,
             domainfile=domainfile_path,
+            grid_spacing=args.grid_spacing,
         )
         print(f"Download complete: {os.path.abspath(target)}")
