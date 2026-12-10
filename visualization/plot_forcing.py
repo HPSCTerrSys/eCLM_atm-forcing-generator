@@ -3,7 +3,9 @@
 Visualize variables from eCLM atmospheric forcing files.
 
 This script creates time series plots of variables from netCDF forcing files.
-Plot labels and metadata are extracted automatically from the netCDF file.
+Plot labels and metadata are taken from `forcing_var_map.py` where a variable
+is known, and otherwise from the netCDF attributes.  Unit conversions are
+display-only; the forcing files are not modified.
 
 Requirements:
     - xarray
@@ -21,9 +23,16 @@ To list available variables in a file:
 """
 import argparse
 import sys
+from pathlib import Path
 
 import matplotlib.pyplot as plt
 import xarray as xr
+
+try:
+    from forcing_var_map import convert_dataarray, get_label, get_unit
+except ImportError:
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+    from forcing_var_map import convert_dataarray, get_label, get_unit
 
 
 def check_files(file_paths, var_names=None):
@@ -69,7 +78,8 @@ def list_variables(ds):
         ds (xr.Dataset): The xarray dataset
 
     Returns:
-        list: List of (variable_name, long_name, units) tuples
+        list: List of (variable_name, long_name, file_units, display_units)
+            tuples
     """
     variables = []
     for var_name in ds.data_vars:
@@ -77,9 +87,12 @@ def list_variables(ds):
         # Skip coordinate variables
         if 'time' not in var.dims:
             continue
-        long_name = var.attrs.get('long_name', var_name)
-        units = var.attrs.get('units', '')
-        variables.append((var_name, long_name, units))
+        long_name = get_label(var_name)
+        if long_name == var_name:
+            long_name = var.attrs.get('long_name', var_name)
+        file_units = var.attrs.get('units', '')
+        display_units = get_unit(var_name) or file_units
+        variables.append((var_name, long_name, file_units, display_units))
     return variables
 
 
@@ -127,16 +140,17 @@ def plot_variable(ds, var_name, ax=None, output_path=None, show=True):
         raise ValueError(f"Variable '{var_name}' does not have a time dimension. "
                          "Only time-dependent variables can be plotted.")
 
-    # Extract metadata
-    long_name = var.attrs.get('long_name', var_name)
-    units = var.attrs.get('units', '')
+    # Extract metadata and apply the display-unit conversion where known.
+    converted = convert_dataarray(var_name, var)
+    long_name = converted.attrs.get('long_name', var_name)
+    units = converted.attrs.get('units', '')
     institution = var.attrs.get('institution', '')
 
     # Get location info
     lat, lon = get_location_info(ds)
 
     # Squeeze out singleton dimensions (nj, ni)
-    data = var.squeeze()
+    data = converted.squeeze()
 
     # Create figure if no axes provided
     standalone = ax is None
@@ -235,14 +249,20 @@ Examples:
     if args.list:
         variables = list_variables(ds0)
         print(f"\nTime-dependent variables in '{args.forcing_files[0]}':")
-        print("-" * 70)
-        print(f"{'Variable':<12} {'Long Name':<40} {'Units':<15}")
-        print("-" * 70)
-        for var_name, long_name, units in variables:
+        print("-" * 92)
+        print(
+            f"{'Variable':<12} {'Long Name':<40} "
+            f"{'File units':<16} {'Display units':<15}"
+        )
+        print("-" * 92)
+        for var_name, long_name, file_units, display_units in variables:
             if len(long_name) > 38:
                 long_name = long_name[:35] + "..."
-            print(f"{var_name:<12} {long_name:<40} {units:<15}")
-        print("-" * 70)
+            print(
+                f"{var_name:<12} {long_name:<40} "
+                f"{file_units:<16} {display_units:<15}"
+            )
+        print("-" * 92)
         ds0.close()
         return
 
@@ -250,7 +270,7 @@ Examples:
     if args.var:
         var_names = args.var
     else:
-        var_names = [vn for vn, _, _ in list_variables(ds0)]
+        var_names = [vn for vn, _, _, _ in list_variables(ds0)]
         if not var_names:
             print("Error: No time-dependent variables found in the first file.")
             ds0.close()
