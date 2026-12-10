@@ -24,6 +24,9 @@ Usage:
 
 The interactive dashboard is served with Panel by default.  Use --save to
 write a standalone HTML file instead of starting a server.
+
+Variable labels and display units are defined in forcing_var_map.py.
+Conversions are display-only; the forcing files are not modified.
 """
 
 from __future__ import annotations
@@ -43,6 +46,12 @@ import panel as pn
 import plotly.graph_objects as go
 import xarray as xr
 from plotly.subplots import make_subplots
+
+try:
+    from forcing_var_map import get_amount_info, get_conversion, get_info
+except ImportError:
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+    from forcing_var_map import get_amount_info, get_conversion, get_info
 
 pn.extension("plotly", sizing_mode="stretch_width")
 
@@ -70,47 +79,7 @@ DERIVED_VARIABLES = ("t2m", "d2m", "q2m", "u10", "v10")
 
 NON_TIMESERIES_VARIABLES = {"ZBOT", "xc_bnds", "yc_bnds"}
 
-FALLBACK_LONG_NAMES = {
-    "FSDS": "Incident solar radiation",
-    "FSDSdif": "Diffuse incident solar radiation",
-    "FSDSdir": "Direct incident solar radiation",
-    "FLDS": "Incident longwave radiation",
-    "PRECTmms": "Precipitation rate",
-    "PSRF": "Surface pressure",
-    "RH": "Relative humidity",
-    "SHUM": "Specific humidity",
-    "QBOT": "Specific humidity at lowest level",
-    "TDEW": "Dew point temperature",
-    "TBOT": "Temperature at lowest level",
-    "WIND": "Wind speed at lowest level",
-    "ZBOT": "Observation height",
-    "t2m": "2 metre temperature",
-    "d2m": "2 metre dew point temperature",
-    "q2m": "Specific humidity at 2 m",
-    "u10": "10 metre U wind component",
-    "v10": "10 metre V wind component",
-}
-
-FALLBACK_UNITS = {
-    "FSDS": "W m-2",
-    "FSDSdif": "W m-2",
-    "FSDSdir": "W m-2",
-    "FLDS": "W m-2",
-    "PRECTmms": "kg m-2 s-1",
-    "PSRF": "Pa",
-    "RH": "%",
-    "SHUM": "kg kg-1",
-    "QBOT": "kg kg-1",
-    "TDEW": "K",
-    "TBOT": "K",
-    "WIND": "m s-1",
-    "ZBOT": "m",
-    "t2m": "K",
-    "d2m": "K",
-    "q2m": "kg kg-1",
-    "u10": "m s-1",
-    "v10": "m s-1",
-}
+# Labels, display units and conversions live in forcing_var_map.py.
 
 AGGREGATION_FREQS = {
     "Daily": "D",
@@ -174,19 +143,6 @@ def _safe_mean(values):
     return float(finite.mean()) if finite.size else None
 
 
-def _is_kelvin(units: str) -> bool:
-    return units.strip().lower() in {"k", "kelvin", "degrees_k"}
-
-
-def _is_pascal(units: str) -> bool:
-    return units.strip().lower().replace(" ", "") in {"pa", "pascal"}
-
-
-def _is_watts_per_m2(units: str) -> bool:
-    normalized = units.strip().lower().replace(" ", "").replace("*", "")
-    return normalized in {"wm-2", "w/m2", "wm2"}
-
-
 def _freq_for(label: str) -> str | None:
     return AGGREGATION_FREQS.get(label)
 
@@ -201,14 +157,42 @@ def _category(name: str) -> str:
 
 def _variable_info(ds: xr.Dataset, name: str) -> "VariableInfo":
     var = ds[name]
-    long_name = var.attrs.get("long_name") or FALLBACK_LONG_NAMES.get(name, name)
-    units = var.attrs.get("units") or FALLBACK_UNITS.get(name, "")
+    file_units = str(var.attrs.get("units", "") or "")
+    mapped = get_info(name)
+
+    if mapped is None:
+        long_name = var.attrs.get("long_name") or name
+        return VariableInfo(
+            name=name,
+            long_name=str(long_name),
+            units=file_units,
+            category=_category(name),
+            unit_in=file_units,
+        )
+
+    conversion = get_conversion(name, file_units)
+    units = conversion[2] if conversion is not None else mapped.unit_out
+    amount_unit, amount_factor = get_amount_info(name, file_units)
     return VariableInfo(
         name=name,
-        long_name=str(long_name),
-        units=str(units),
+        long_name=mapped.label,
+        units=units,
         category=_category(name),
+        unit_in=file_units or mapped.unit_in,
+        amount_unit=amount_unit,
+        amount_factor=amount_factor,
     )
+
+
+def _convert_series(name: str, series: pd.Series, input_units: str) -> pd.Series:
+    """Apply the display-unit conversion to a pandas Series."""
+    conversion = get_conversion(name, input_units)
+    if conversion is None:
+        return series
+    factor, offset, _, _ = conversion
+    if factor == 1.0 and offset == 0.0:
+        return series
+    return series * factor + offset
 
 
 def _location_info(ds: xr.Dataset):
@@ -236,11 +220,26 @@ def _dataset_source(ds: xr.Dataset) -> str:
     return ""
 
 
+def _time_diffs_seconds(index: pd.DatetimeIndex) -> np.ndarray:
+    """Return consecutive time differences in seconds.
+
+    ``DatetimeIndex.asi8`` is expressed in the resolution of the index dtype,
+    which is nanoseconds on older pandas but may be microseconds on newer
+    versions.  Converting through ``timedelta64[ns]`` keeps this independent
+    of the pandas default resolution.
+    """
+    if len(index) < 2:
+        return np.array([], dtype=float)
+    values = np.asarray(index)
+    diffs = np.diff(values).astype("timedelta64[ns]").astype(np.int64)
+    return diffs / 1e9
+
+
 def _step_seconds(index: pd.DatetimeIndex, fallback: float = 3600.0) -> float:
     """Estimate the nominal time step in seconds."""
     if len(index) < 2:
         return fallback
-    diffs = np.diff(index.asi8) / 1e9
+    diffs = _time_diffs_seconds(index)
     diffs = diffs[diffs > 0]
     if not len(diffs):
         return fallback
@@ -257,7 +256,7 @@ def _step_weights(
     if n == 1:
         return np.array([fallback_seconds], dtype=float)
 
-    diffs = np.diff(index.asi8) / 1e9
+    diffs = _time_diffs_seconds(index)
     diffs = np.where(diffs > 0, diffs, fallback_seconds)
     last = diffs[-1] if diffs.size else fallback_seconds
     weights = np.empty(n, dtype=float)
@@ -283,22 +282,30 @@ def _to_series(ds: xr.Dataset, name: str) -> pd.Series:
     return series.astype(float)
 
 
-def _integration_series(series: pd.Series, step_seconds: float) -> pd.Series:
+def _integration_series(
+    series: pd.Series,
+    step_seconds: float,
+    scale: float = 1.0,
+) -> pd.Series:
     """Convert a rate series to an amount represented by each timestamp."""
     if series.empty:
         return series
     weights = _step_weights(series.index, step_seconds)
     return pd.Series(
-        series.to_numpy(dtype=float) * weights,
+        series.to_numpy(dtype=float) * scale * weights,
         index=series.index,
         name=series.name,
     )
 
 
-def _integrate(series: pd.Series, step_seconds: float) -> float | None:
+def _integrate(
+    series: pd.Series,
+    step_seconds: float,
+    scale: float = 1.0,
+) -> float | None:
     if series.empty:
         return None
-    values = series.to_numpy(dtype=float)
+    values = series.to_numpy(dtype=float) * scale
     weights = _step_weights(series.index, step_seconds)
     total = np.nansum(values * weights)
     return _as_float(total)
@@ -315,6 +322,8 @@ def _aggregate_stats(
     freq: str,
     step_seconds: float,
     include_total: bool = False,
+    amount_factor: float = 1.0,
+    total_label: str = "Total",
 ) -> pd.DataFrame:
     if series.empty:
         return pd.DataFrame()
@@ -330,8 +339,8 @@ def _aggregate_stats(
     )
 
     if include_total:
-        amounts = _integration_series(series, step_seconds)
-        stats["Total [mm]"] = amounts.resample(
+        amounts = _integration_series(series, step_seconds, scale=amount_factor)
+        stats[total_label] = amounts.resample(
             freq, label="left", closed="left"
         ).sum(min_count=1)
 
@@ -470,6 +479,9 @@ class VariableInfo:
     long_name: str
     units: str
     category: str
+    unit_in: str = ""
+    amount_unit: str = ""
+    amount_factor: float = 1.0
 
 
 class ForcingDashboard:
@@ -495,7 +507,14 @@ class ForcingDashboard:
             if "time" in ds[name].dims
             and name not in NON_TIMESERIES_VARIABLES
         ]
-        self.series = {info.name: _to_series(ds, info.name) for info in self.infos}
+        self.series = {
+            info.name: _convert_series(
+                info.name,
+                _to_series(ds, info.name),
+                info.unit_in,
+            )
+            for info in self.infos
+        }
 
         self.initial_start = self._clip_start(initial_start)
         self.initial_end = self._clip_end(initial_end)
@@ -622,7 +641,7 @@ class ForcingDashboard:
         wind = self._selected_series("WIND")
         if not wind.empty:
             info = self._preferred_info("WIND")
-            return wind, info.units if info else "m s-1"
+            return wind, info.units if info else "m/s"
 
         u = self._selected_series("u10")
         v = self._selected_series("v10")
@@ -630,9 +649,9 @@ class ForcingDashboard:
             aligned = pd.concat([u, v], axis=1, keys=["u", "v"]).dropna()
             speed = np.sqrt(aligned["u"] ** 2 + aligned["v"] ** 2)
             speed.name = "WIND"
-            return speed, "m s-1"
+            return speed, "m/s"
 
-        return pd.Series(dtype=float), "m s-1"
+        return pd.Series(dtype=float), "m/s"
 
     # -- KPI cards ---------------------------------------------------------
 
@@ -660,17 +679,36 @@ class ForcingDashboard:
 
     def _build_kpis(self, _date_range_value=None):
         precip = self._selected_series("PRECTmms")
-        # PRECTmms is a rate.  kg m-2 s-1 is numerically equivalent to mm s-1,
-        # so integrating the rate over time directly gives millimetres.
-        total_precip = _integrate(precip, self.step_seconds)
-        daily_precip = _aggregate_stats(
-            precip, "D", self.step_seconds, include_total=True
-        )
-        if daily_precip.empty or "Total [mm]" not in daily_precip:
+        precip_info = self._preferred_info("PRECTmms")
+        if precip_info is not None and precip_info.amount_unit:
+            total_precip = _integrate(
+                precip,
+                self.step_seconds,
+                scale=precip_info.amount_factor,
+            )
+            total_precip_unit = precip_info.amount_unit
+            total_column = f"Total [{precip_info.amount_unit}]"
+            daily_precip = _aggregate_stats(
+                precip,
+                "D",
+                self.step_seconds,
+                include_total=True,
+                amount_factor=precip_info.amount_factor,
+                total_label=total_column,
+            )
+        else:
+            total_precip = None
+            total_precip_unit = "mm"
+            total_column = ""
+            daily_precip = _aggregate_stats(
+                precip, "D", self.step_seconds
+            )
+
+        if daily_precip.empty or not total_column or total_column not in daily_precip:
             rainy_days = None
             max_daily_precip = None
         else:
-            daily_totals = daily_precip["Total [mm]"].dropna()
+            daily_totals = daily_precip[total_column].dropna()
             rainy_days = (
                 int((daily_totals >= 0.1).sum())
                 if not daily_totals.empty
@@ -681,48 +719,37 @@ class ForcingDashboard:
         temp = self._preferred_series("TBOT", "t2m")
         temp_info = self._preferred_info("TBOT", "t2m")
         temp_values = temp.to_numpy(dtype=float)
-        if temp_info and _is_kelvin(temp_info.units):
-            temp_values = temp_values - 273.15
-            temp_unit = "°C"
-        else:
-            temp_unit = temp_info.units if temp_info else "K"
+        temp_unit = temp_info.units if temp_info else ""
 
         wind, wind_unit = self._wind_series()
         pressure = self._preferred_series("PSRF")
         pressure_info = self._preferred_info("PSRF")
         pressure_values = pressure.to_numpy(dtype=float)
-        if pressure_info and _is_pascal(pressure_info.units):
-            pressure_values = pressure_values / 100.0
-            pressure_unit = "hPa"
-        else:
-            pressure_unit = pressure_info.units if pressure_info else "Pa"
+        pressure_unit = pressure_info.units if pressure_info else ""
 
         humidity = self._preferred_series("QBOT", "q2m", "SHUM", "RH")
         humidity_info = self._preferred_info("QBOT", "q2m", "SHUM", "RH")
         humidity_values = humidity.to_numpy(dtype=float)
-        if humidity_info and humidity_info.name == "RH":
-            humidity_unit = "%"
-        else:
-            humidity_values = humidity_values * 1000.0
-            humidity_unit = "g kg-1"
+        humidity_unit = humidity_info.units if humidity_info else ""
 
         fsds = self._selected_series("FSDS")
         fsds_info = self._preferred_info("FSDS")
-        if fsds_info and _is_watts_per_m2(fsds_info.units):
-            fsds_total = _integrate(fsds, self.step_seconds)
-            shortwave_value = (
-                fsds_total / 3.6e6 if fsds_total is not None else None
+        if fsds_info is not None and fsds_info.amount_unit:
+            shortwave_value = _integrate(
+                fsds,
+                self.step_seconds,
+                scale=fsds_info.amount_factor,
             )
-            shortwave_unit = "kWh m-2"
+            shortwave_unit = fsds_info.amount_unit
             shortwave_name = "Total shortwave"
         else:
             shortwave_value = _safe_mean(fsds.to_numpy(dtype=float))
-            shortwave_unit = fsds_info.units if fsds_info else "W m-2"
+            shortwave_unit = fsds_info.units if fsds_info else ""
             shortwave_name = "Mean shortwave"
 
         flds = self._selected_series("FLDS")
         flds_info = self._preferred_info("FLDS")
-        flds_unit = flds_info.units if flds_info else "W m-2"
+        flds_unit = flds_info.units if flds_info else ""
 
         actual_count = self._selected_time_count()
         expected_count = self._expected_time_count()
@@ -733,7 +760,11 @@ class ForcingDashboard:
 
         cards = [
             self._kpi_card(
-                "Total precipitation", total_precip, "mm", "#0b7285", 1
+                "Total precipitation",
+                total_precip,
+                total_precip_unit,
+                "#0b7285",
+                1,
             ),
             self._kpi_card("Rainy days", rainy_days, "days", "#2b8a3e", 0),
             self._kpi_card(
@@ -983,10 +1014,14 @@ class ForcingDashboard:
                 f"Thin line: raw time series; thick line: "
                 f"{AGGREGATION_LABELS[aggregation]} mean."
             )
-        if "PRECTmms" in {info.name for info in infos}:
+        precip_info = self._preferred_info("PRECTmms")
+        if precip_info is not None:
+            amount_unit = precip_info.amount_unit or "mm"
             note += (
-                " Precipitation is shown as a rate here; integrated totals "
-                "are shown in the KPI cards and aggregated tables."
+                f" Precipitation is shown as a rate in {precip_info.units}; "
+                f"its daily mean equals the daily total in {amount_unit}. "
+                "Integrated totals are shown in the KPI cards and aggregated "
+                "tables."
             )
 
         return pn.Column(
@@ -1129,11 +1164,16 @@ class ForcingDashboard:
         ]
 
         if freq:
+            include_total = info.amount_unit == "mm"
             stats = _aggregate_stats(
                 series,
                 freq,
                 self.step_seconds,
-                include_total=(variable == "PRECTmms"),
+                include_total=include_total,
+                amount_factor=info.amount_factor,
+                total_label=(
+                    f"Total [{info.amount_unit}]" if include_total else "Total"
+                ),
             )
             content.append(self._table_pane(stats, info, aggregation))
 
@@ -1208,13 +1248,19 @@ class ForcingDashboard:
 
         info = next(info for info in self.infos if info.name == variable)
         series = self._selected_series(variable)
+        include_total = info.amount_unit == "mm"
+        total_label = (
+            f"Total [{info.amount_unit}]" if include_total else "Total"
+        )
         tabs = []
         for aggregation, freq in AGGREGATION_FREQS.items():
             stats = _aggregate_stats(
                 series,
                 freq,
                 self.step_seconds,
-                include_total=(variable == "PRECTmms"),
+                include_total=include_total,
+                amount_factor=info.amount_factor,
+                total_label=total_label,
             )
             tabs.append(
                 (
@@ -1230,7 +1276,7 @@ class ForcingDashboard:
     def _build_quality(self, _date_range_value=None):
         start, end = self._selected_bounds()
         selected_times = self.time[(self.time >= start) & (self.time <= end)]
-        diffs = np.diff(selected_times.asi8) / 1e9
+        diffs = _time_diffs_seconds(selected_times)
         gap_count = int((diffs > self.step_seconds * 1.5).sum())
         duplicate_count = int(selected_times.duplicated().sum())
 
@@ -1244,6 +1290,7 @@ class ForcingDashboard:
                 {
                     "Variable": info.name,
                     "Long name": info.long_name,
+                    "Input units": info.unit_in,
                     "Units": info.units,
                     "N": int(values.size),
                     "Missing/NaN": int((~finite).sum()),
